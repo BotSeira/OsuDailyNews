@@ -252,7 +252,7 @@ class NewsApi {
                 if (bms.has("tags") && !bms.get("tags").isJsonNull()) {
                     String tags = bms.get("tags").getAsString().strip();
                     if (!tags.isEmpty()) {
-                        item.addProperty("tags", tags.length() > 200 ? tags.substring(0, 200) : tags);
+                        item.addProperty("tags", tags.length() > 500 ? tags.substring(0, 500) : tags);
                     }
                 }
                 if (bms.has("genre_id") && !bms.get("genre_id").isJsonNull()) {
