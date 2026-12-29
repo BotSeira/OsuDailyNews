@@ -1,0 +1,30 @@
+timeZone: Asia/Shanghai
+
+# 可选 HTTP 代理，各服务独立开关
+proxy:
+  osu: { enabled: false, host: 127.0.0.1, port: 7890 }
+  llm: { enabled: false, host: 127.0.0.1, port: 7890 }
+  braveSearch: { enabled: false, host: 127.0.0.1, port: 7890 }
+
+osu:
+  clientId: ''
+  clientSecret: ''
+
+braveSearchApiKey: ''
+
+llm:
+  route: /chat/completions  # 可改为 /responses
+  endpoint: https://api.openai.com/v1
+  apiKey: ''
+  model: ''
+  promptFile: prompt.md
+
+# 指向已登录的原生可执行文件
+bridgePath: tencent-channel-cli
+target:
+  guild: ''
+  channel: ''
+
+# 可选，自建代理时覆盖
+# osuBaseUrl: https://osu.ppy.sh
+# braveSearchUrl: https://api.search.brave.com/res/v1/web/search
