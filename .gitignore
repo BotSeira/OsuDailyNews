@@ -45,3 +45,4 @@ build/
 /state.json
 /daily.lock
 /pending.json
+/.idea/

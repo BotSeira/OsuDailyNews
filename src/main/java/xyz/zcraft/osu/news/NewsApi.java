@@ -25,6 +25,15 @@ class NewsApi {
     private static final Logger LOG = LogManager.getLogger(NewsApi.class);
     private static final Gson JSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final HttpClient DEFAULT_HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+    private static final Map<Integer, String> GENRES = Map.ofEntries(
+            Map.entry(2, "Video Game"), Map.entry(3, "Anime"), Map.entry(4, "Rock"), Map.entry(5, "Pop"),
+            Map.entry(6, "Other"), Map.entry(7, "Novelty"), Map.entry(9, "Hip Hop"), Map.entry(10, "Electronic"),
+            Map.entry(11, "Metal"), Map.entry(12, "Classical"), Map.entry(13, "Folk"), Map.entry(14, "Jazz"));
+    private static final Map<Integer, String> LANGUAGES = Map.ofEntries(
+            Map.entry(2, "English"), Map.entry(3, "Japanese"), Map.entry(4, "Chinese"), Map.entry(5, "Instrumental"),
+            Map.entry(6, "Korean"), Map.entry(7, "French"), Map.entry(8, "German"), Map.entry(9, "Swedish"),
+            Map.entry(10, "Spanish"), Map.entry(11, "Italian"), Map.entry(12, "Russian"), Map.entry(13, "Polish"),
+            Map.entry(14, "Other"));
     private final HttpClient osuHttp;
     private final HttpClient llmHttp;
     private final HttpClient braveHttp;
@@ -70,12 +79,17 @@ class NewsApi {
 
     private static JsonObject send(String operation, HttpClient client, HttpRequest.Builder builder)
             throws IOException, InterruptedException {
+        return sendElement(operation, client, builder).getAsJsonObject();
+    }
+
+    private static JsonElement sendElement(String operation, HttpClient client, HttpRequest.Builder builder)
+            throws IOException, InterruptedException {
         var request = builder.timeout(Duration.ofMinutes(3)).header("Accept", "application/json").build();
         var response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if (response.statusCode() / 100 != 2) {
             throw new IOException(operation + " 返回 HTTP " + response.statusCode());
         }
-        return JsonParser.parseString(response.body()).getAsJsonObject();
+        return JsonParser.parseString(response.body());
     }
 
     private static String encode(String value) {
@@ -108,7 +122,11 @@ class NewsApi {
     }
 
     private JsonObject get(String operation, String path) throws IOException, InterruptedException {
-        return send(operation, osuHttp, HttpRequest.newBuilder(URI.create(base + "/api/v2/" + path))
+        return getElement(operation, path).getAsJsonObject();
+    }
+
+    private JsonElement getElement(String operation, String path) throws IOException, InterruptedException {
+        return sendElement(operation, osuHttp, HttpRequest.newBuilder(URI.create(base + "/api/v2/" + path))
                 .header("Authorization", "Bearer " + token));
     }
 
@@ -174,6 +192,101 @@ class NewsApi {
             if (items.size() < 21) break;
         }
         return result;
+    }
+
+    JsonObject dailyChallenge() throws IOException, InterruptedException {
+        var list = getElement("每日挑战列表", "rooms?category=daily_challenge&mode=active");
+        JsonArray rooms = list instanceof JsonArray arr ? arr : new JsonArray();
+        if (rooms.isEmpty()) {
+            list = getElement("每日挑战列表", "rooms?category=daily_challenge");
+            if (!(list instanceof JsonArray fallback) || fallback.isEmpty()) return null;
+            rooms = fallback;
+        }
+        long roomId = rooms.get(0).getAsJsonObject().get("id").getAsLong();
+        var room = get("每日挑战详情 " + roomId, "rooms/" + roomId);
+        var result = new JsonObject();
+        for (String key : List.of("name", "starts_at", "ends_at", "participant_count")) {
+            if (room.has(key)) result.add(key, room.get(key));
+        }
+        if (room.get("playlist") instanceof JsonArray playlist && !playlist.isEmpty()) {
+            var item = playlist.get(0).getAsJsonObject();
+            if (item.has("required_mods")) result.add("required_mods", item.get("required_mods"));
+            boolean freeMods = item.get("allowed_mods") instanceof JsonArray allowed && !allowed.isEmpty();
+            result.addProperty("free_mods_allowed", freeMods);
+            if (item.get("beatmap") instanceof JsonObject bm) {
+                var bmInfo = new JsonObject();
+                for (String key : List.of("version", "mode", "difficulty_rating", "bpm", "total_length")) {
+                    if (bm.has(key)) bmInfo.add(key, bm.get(key));
+                }
+                if (bm.get("beatmapset") instanceof JsonObject bms) {
+                    for (String key : List.of("title", "title_unicode", "artist", "artist_unicode", "creator")) {
+                        if (bms.has(key)) bmInfo.add(key, bms.get(key));
+                    }
+                }
+                result.add("beatmap", bmInfo);
+            }
+        }
+        LOG.info("每日挑战：{}", result.has("name") ? result.get("name").getAsString() : roomId);
+        return result;
+    }
+
+    List<JsonObject> recentBeatmaps(Instant since, int limit) throws IOException, InterruptedException {
+        List<JsonObject> maps = new ArrayList<>();
+        for (String status : List.of("ranked", "loved")) {
+            var page = get("新上架谱面 " + status, "beatmapsets/search?s=" + status + "&sort=ranked_desc");
+            if (!(page.get("beatmapsets") instanceof JsonArray beatmapsets)) continue;
+            for (var el : beatmapsets) {
+                var bms = el.getAsJsonObject();
+                if (!bms.has("ranked_date") || bms.get("ranked_date").isJsonNull()) continue;
+                if (Instant.parse(bms.get("ranked_date").getAsString()).isBefore(since)) continue;
+                var item = new JsonObject();
+                item.addProperty("status", status);
+                for (String key : List.of("title", "title_unicode", "artist", "artist_unicode",
+                        "creator", "source", "favourite_count", "play_count", "ranked_date")) {
+                    if (bms.has(key) && !bms.get(key).isJsonNull()) {
+                        if (!bms.get(key).isJsonPrimitive() || !bms.get(key).getAsString().isBlank()) {
+                            item.add(key, bms.get(key));
+                        }
+                    }
+                }
+                if (bms.has("tags") && !bms.get("tags").isJsonNull()) {
+                    String tags = bms.get("tags").getAsString().strip();
+                    if (!tags.isEmpty()) {
+                        item.addProperty("tags", tags.length() > 200 ? tags.substring(0, 200) : tags);
+                    }
+                }
+                if (bms.has("genre_id") && !bms.get("genre_id").isJsonNull()) {
+                    String genre = GENRES.get(bms.get("genre_id").getAsInt());
+                    if (genre != null) item.addProperty("genre", genre);
+                }
+                if (bms.has("language_id") && !bms.get("language_id").isJsonNull()) {
+                    String language = LANGUAGES.get(bms.get("language_id").getAsInt());
+                    if (language != null) item.addProperty("language", language);
+                }
+                Set<String> modes = new LinkedHashSet<>();
+                double minStar = Double.MAX_VALUE;
+                double maxStar = 0;
+                if (bms.get("beatmaps") instanceof JsonArray beatmaps) {
+                    for (var bmEl : beatmaps) {
+                        var bm = bmEl.getAsJsonObject();
+                        modes.add(bm.get("mode").getAsString());
+                        double sr = bm.get("difficulty_rating").getAsDouble();
+                        minStar = Math.min(minStar, sr);
+                        maxStar = Math.max(maxStar, sr);
+                    }
+                }
+                item.addProperty("modes", String.join(",", modes));
+                if (minStar <= maxStar) {
+                    item.addProperty("star_range", String.format(Locale.ROOT, "%.2f - %.2f", minStar, maxStar));
+                }
+                maps.add(item);
+            }
+        }
+        maps.sort(Comparator.comparingInt((JsonObject o) ->
+                o.has("favourite_count") && !o.get("favourite_count").isJsonNull()
+                        ? o.get("favourite_count").getAsInt() : 0).reversed());
+        LOG.info("近 24 小时新上架谱面共 {} 张，选取前 {} 张", maps.size(), Math.min(limit, maps.size()));
+        return maps.size() > limit ? maps.subList(0, limit) : maps;
     }
 
     JsonArray search(LocalDate day) throws IOException, InterruptedException {
