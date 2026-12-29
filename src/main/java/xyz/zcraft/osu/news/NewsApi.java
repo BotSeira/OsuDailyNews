@@ -25,6 +25,8 @@ class NewsApi {
     private static final Logger LOG = LogManager.getLogger(NewsApi.class);
     private static final Gson JSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final HttpClient DEFAULT_HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+    private static final String OSU_API_VERSION = "20250410";
+    private static final List<String> CHANGELOG_ENTRY_FIELDS = List.of("type", "category", "title", "major", "message");
     private static final Map<Integer, String> GENRES = Map.ofEntries(
             Map.entry(2, "Video Game"), Map.entry(3, "Anime"), Map.entry(4, "Rock"), Map.entry(5, "Pop"),
             Map.entry(6, "Other"), Map.entry(7, "Novelty"), Map.entry(9, "Hip Hop"), Map.entry(10, "Electronic"),
@@ -125,9 +127,34 @@ class NewsApi {
         return getElement(operation, path).getAsJsonObject();
     }
 
-    private JsonElement getElement(String operation, String path) throws IOException, InterruptedException {
-        return sendElement(operation, osuHttp, HttpRequest.newBuilder(URI.create(base + "/api/v2/" + path))
-                .header("Authorization", "Bearer " + token));
+    private static void copyBeatmapsetMeta(JsonObject bms, JsonObject target) {
+        for (String key : List.of("title", "title_unicode", "artist", "artist_unicode", "creator", "source")) {
+            if (bms.has(key) && !bms.get(key).isJsonNull()) {
+                if (!bms.get(key).isJsonPrimitive() || !bms.get(key).getAsString().isBlank()) {
+                    target.add(key, bms.get(key));
+                }
+            }
+        }
+        if (bms.has("tags") && !bms.get("tags").isJsonNull()) {
+            String tags = bms.get("tags").getAsString().strip();
+            if (!tags.isEmpty()) {
+                target.addProperty("tags", tags.length() > 500 ? tags.substring(0, 500) : tags);
+            }
+        }
+        if (bms.get("genre") instanceof JsonObject g && g.has("name") && !g.get("name").isJsonNull()) {
+            String name = g.get("name").getAsString();
+            if (!name.isBlank() && !"Unspecified".equalsIgnoreCase(name)) target.addProperty("genre", name);
+        } else if (bms.has("genre_id") && !bms.get("genre_id").isJsonNull()) {
+            String genre = GENRES.get(bms.get("genre_id").getAsInt());
+            if (genre != null) target.addProperty("genre", genre);
+        }
+        if (bms.get("language") instanceof JsonObject l && l.has("name") && !l.get("name").isJsonNull()) {
+            String name = l.get("name").getAsString();
+            if (!name.isBlank() && !"Unspecified".equalsIgnoreCase(name)) target.addProperty("language", name);
+        } else if (bms.has("language_id") && !bms.get("language_id").isJsonNull()) {
+            String language = LANGUAGES.get(bms.get("language_id").getAsInt());
+            if (language != null) target.addProperty("language", language);
+        }
     }
 
     List<JsonObject> news(Set<Long> seen, Instant since)
@@ -165,6 +192,51 @@ class NewsApi {
         throw new IOException("新闻分页游标重复");
     }
 
+    private static JsonArray extractUserTags(JsonObject detail, Long beatmapId) {
+        var result = new JsonArray();
+        if (!(detail.get("related_tags") instanceof JsonArray related) || related.isEmpty()) return result;
+        Map<Integer, String> names = new LinkedHashMap<>();
+        for (var el : related) {
+            var tag = el.getAsJsonObject();
+            if (tag.has("id") && tag.has("name") && !tag.get("name").isJsonNull()) {
+                names.put(tag.get("id").getAsInt(), tag.get("name").getAsString());
+            }
+        }
+        if (names.isEmpty()) return result;
+        Map<Integer, Integer> counts = new LinkedHashMap<>();
+        if (detail.get("beatmaps") instanceof JsonArray beatmaps) {
+            for (var el : beatmaps) {
+                var bm = el.getAsJsonObject();
+                if (beatmapId != null && (!bm.has("id") || bm.get("id").getAsLong() != beatmapId)) continue;
+                if (bm.get("top_tag_ids") instanceof JsonArray topTags) {
+                    for (var tagEl : topTags) {
+                        var t = tagEl.getAsJsonObject();
+                        int id = t.get("tag_id").getAsInt();
+                        int count = t.has("count") ? t.get("count").getAsInt() : 1;
+                        counts.merge(id, count, Integer::sum);
+                    }
+                }
+            }
+        }
+        if (!counts.isEmpty()) {
+            counts.entrySet().stream()
+                    .sorted(Map.Entry.<Integer, Integer>comparingByValue().reversed())
+                    .map(e -> names.get(e.getKey()))
+                    .filter(Objects::nonNull)
+                    .limit(8)
+                    .forEach(result::add);
+        } else {
+            names.values().stream().limit(8).forEach(result::add);
+        }
+        return result;
+    }
+
+    private JsonElement getElement(String operation, String path) throws IOException, InterruptedException {
+        return sendElement(operation, osuHttp, HttpRequest.newBuilder(URI.create(base + "/api/v2/" + path))
+                .header("Authorization", "Bearer " + token)
+                .header("X-Api-Version", OSU_API_VERSION));
+    }
+
     List<JsonObject> builds(long previous, Instant since) throws IOException, InterruptedException {
         List<JsonObject> result = new ArrayList<>();
         long maxId = Long.MAX_VALUE;
@@ -180,14 +252,25 @@ class NewsApi {
                 if (id <= previous || Instant.parse(required(build, "created_at")).isBefore(since)) return result;
                 if (id > maxId) throw new IOException("更新日志分页顺序异常");
                 maxId = id - 1;
-                if (!(build.get("changelog_entries") instanceof JsonArray)) {
+                if (!(build.get("changelog_entries") instanceof JsonArray entries)) {
                     throw new IOException("缺少完整更新日志 " + id);
                 }
+                var trimmed = new JsonArray();
+                for (var entryEl : entries) {
+                    var entry = entryEl.getAsJsonObject();
+                    var slim = new JsonObject();
+                    for (String key : CHANGELOG_ENTRY_FIELDS) {
+                        if (entry.has(key) && !entry.get(key).isJsonNull()) {
+                            slim.add(key, entry.get(key));
+                        }
+                    }
+                    trimmed.add(slim);
+                }
+                build.add("changelog_entries", trimmed);
                 String stream = required(build.getAsJsonObject("update_stream"), "name");
                 build.addProperty("url", "https://osu.ppy.sh/home/changelog/" + stream + "/" + required(build, "version"));
                 result.add(build);
-                LOG.debug("新增版本 {} {}，ID {}，更新条目 {} 条", stream, build.get("version"), id,
-                        build.getAsJsonArray("changelog_entries").size());
+                LOG.debug("新增版本 {} {}，ID {}，更新条目 {} 条", stream, build.get("version"), id, trimmed.size());
             }
             if (items.size() < 21) break;
         }
@@ -218,10 +301,20 @@ class NewsApi {
                 for (String key : List.of("version", "mode", "difficulty_rating", "bpm", "total_length")) {
                     if (bm.has(key)) bmInfo.add(key, bm.get(key));
                 }
+                Long beatmapId = bm.has("id") && !bm.get("id").isJsonNull() ? bm.get("id").getAsLong() : null;
+                Long beatmapsetId = bm.has("beatmapset_id") && !bm.get("beatmapset_id").isJsonNull()
+                        ? bm.get("beatmapset_id").getAsLong() : null;
                 if (bm.get("beatmapset") instanceof JsonObject bms) {
-                    for (String key : List.of("title", "title_unicode", "artist", "artist_unicode", "creator")) {
-                        if (bms.has(key)) bmInfo.add(key, bms.get(key));
+                    copyBeatmapsetMeta(bms, bmInfo);
+                    if (beatmapsetId == null && bms.has("id") && !bms.get("id").isJsonNull()) {
+                        beatmapsetId = bms.get("id").getAsLong();
                     }
+                }
+                if (beatmapsetId != null) {
+                    var detail = get("每日挑战谱面集 " + beatmapsetId, "beatmapsets/" + beatmapsetId);
+                    copyBeatmapsetMeta(detail, bmInfo);
+                    var userTags = extractUserTags(detail, beatmapId);
+                    if (!userTags.isEmpty()) bmInfo.add("user_tags", userTags);
                 }
                 result.add("beatmap", bmInfo);
             }
@@ -241,27 +334,10 @@ class NewsApi {
                 if (Instant.parse(bms.get("ranked_date").getAsString()).isBefore(since)) continue;
                 var item = new JsonObject();
                 item.addProperty("status", status);
-                for (String key : List.of("title", "title_unicode", "artist", "artist_unicode",
-                        "creator", "source", "favourite_count", "play_count", "ranked_date")) {
-                    if (bms.has(key) && !bms.get(key).isJsonNull()) {
-                        if (!bms.get(key).isJsonPrimitive() || !bms.get(key).getAsString().isBlank()) {
-                            item.add(key, bms.get(key));
-                        }
-                    }
-                }
-                if (bms.has("tags") && !bms.get("tags").isJsonNull()) {
-                    String tags = bms.get("tags").getAsString().strip();
-                    if (!tags.isEmpty()) {
-                        item.addProperty("tags", tags.length() > 500 ? tags.substring(0, 500) : tags);
-                    }
-                }
-                if (bms.has("genre_id") && !bms.get("genre_id").isJsonNull()) {
-                    String genre = GENRES.get(bms.get("genre_id").getAsInt());
-                    if (genre != null) item.addProperty("genre", genre);
-                }
-                if (bms.has("language_id") && !bms.get("language_id").isJsonNull()) {
-                    String language = LANGUAGES.get(bms.get("language_id").getAsInt());
-                    if (language != null) item.addProperty("language", language);
+                if (bms.has("id") && !bms.get("id").isJsonNull()) item.add("id", bms.get("id"));
+                copyBeatmapsetMeta(bms, item);
+                for (String key : List.of("favourite_count", "play_count", "ranked_date")) {
+                    if (bms.has(key) && !bms.get(key).isJsonNull()) item.add(key, bms.get(key));
                 }
                 Set<String> modes = new LinkedHashSet<>();
                 double minStar = Double.MAX_VALUE;
@@ -285,8 +361,17 @@ class NewsApi {
         maps.sort(Comparator.comparingInt((JsonObject o) ->
                 o.has("favourite_count") && !o.get("favourite_count").isJsonNull()
                         ? o.get("favourite_count").getAsInt() : 0).reversed());
-        LOG.info("近 24 小时新上架谱面共 {} 张，选取前 {} 张", maps.size(), Math.min(limit, maps.size()));
-        return maps.size() > limit ? maps.subList(0, limit) : maps;
+        List<JsonObject> selected = maps.size() > limit ? new ArrayList<>(maps.subList(0, limit)) : maps;
+        for (var item : selected) {
+            if (!item.has("id") || item.get("id").isJsonNull()) continue;
+            long bmsId = item.remove("id").getAsLong();
+            var detail = get("谱面集详情 " + bmsId, "beatmapsets/" + bmsId);
+            copyBeatmapsetMeta(detail, item);
+            var userTags = extractUserTags(detail, null);
+            if (!userTags.isEmpty()) item.add("user_tags", userTags);
+        }
+        LOG.info("近 24 小时新上架谱面共 {} 张，选取前 {} 张", maps.size(), selected.size());
+        return selected;
     }
 
     JsonArray search(LocalDate day) throws IOException, InterruptedException {
