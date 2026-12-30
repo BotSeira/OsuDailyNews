@@ -19,7 +19,7 @@ import java.util.*;
 public class OsuNews {
     private static final Logger LOG = LogManager.getLogger(OsuNews.class);
     private static final Gson JSON = new Gson();
-    private static final int EXCERPT_LIMIT = 160;
+    private static final int EXCERPT_LIMIT = 320;
 
     static void main(String[] args) throws Exception {
         boolean preview = Arrays.equals(args, new String[]{"--dry-run"});
@@ -29,9 +29,10 @@ public class OsuNews {
         }
         if (!ConfigLoader.configExists()) {
             ConfigLoader.copyDefaultConfig();
-            if (!Files.exists(Path.of("prompt.md"))) {
+            final Path promptFile = Path.of("prompt.md");
+            if (!Files.exists(promptFile)) {
                 try (var in = OsuNews.class.getResourceAsStream("/example-prompt.md")) {
-                    Files.copy(in, Path.of("prompt.md"));
+                    Files.copy(Objects.requireNonNull(in), promptFile);
                 }
             }
             LOG.info("已生成 config.yml，请配置后重新运行");
